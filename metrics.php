@@ -9,7 +9,8 @@
 //          there was more than 30 minutes of quiet
 //   engaged visit  a visit that looked at 2 or more pages
 //   robot  a user agent that is a search spider, uptime monitor, scraper
-//          library, or that get_browser() says is a crawler
+//          library, or that get_browser() says is a crawler, or any hit from
+//          a cloud server's hostname (METRICS_CLOUD_HOSTS)
 //
 // Needs MariaDB 10.2+ (window functions). Read-only: no schema changes.
 
@@ -28,6 +29,10 @@ define('METRICS_MAX_HUMAN_PAGES', 40);
 // User agents containing any of these words are robots (case-insensitive, MariaDB REGEXP).
 // get_browser() catches more; this is the cheap first pass.
 define('METRICS_BOT_WORDS', 'bot|crawl|spider|slurp|scrape|probe|statping|uptime|monitor|audit|scanner|facebookexternalhit|bingpreview|ahrefs|semrush|mj12|petalbot|bytespider|seokicks|curl|wget|python|go-http|java/|okhttp|axios|libwww|httpclient|http-client|scrapy|headless|phantom');
+// Hostnames (Apache's reverse lookup, saved in sitehits.hit_addr) ending in any of these are rented cloud
+// servers, not people at home. Their robots wear ordinary browser user agents, so METRICS_BOT_WORDS can't
+// catch them. Plain text endings, separated by | (the dots are made literal for you).
+define('METRICS_CLOUD_HOSTS', 'amazonaws.com|googleusercontent.com|cloudapp.azure.com|cloudapp.net|linodeusercontent.com|vultrusercontent.com|your-server.de|contaboserver.net|vps.ovh.net');
 
 function MetricsEsc($s) {
 	global $conn;
@@ -148,7 +153,20 @@ function MetricsHumanSQL($humans) {
 	if (count($humans) == 0) { return "1 = 0"; }
 	$list = array();
 	foreach ($humans as $ua) { $list[] = "'" . MetricsEsc($ua) . "'"; }
-	return "COALESCE(user_agent,'') IN (" . implode(",", $list) . ")";
+	// A person's browser user agent coming from a cloud server is still a robot.
+	return "(COALESCE(user_agent,'') IN (" . implode(",", $list) . ") AND NOT (" . MetricsCloudSQL() . "))";
+}
+
+function MetricsCloudSQL() {
+	// SQL condition: the hit came from a rented cloud server, judged by its reverse-DNS hostname
+	$endings = array();
+	foreach (explode('|', METRICS_CLOUD_HOSTS) as $ending) {
+		if (trim($ending) !== '') {
+			$endings[] = str_replace('.', '[.]', trim($ending));
+		}
+	}
+	if (count($endings) == 0) { return "1 = 0"; }
+	return "COALESCE(hit_addr,'') REGEXP '(" . MetricsEsc(implode('|', $endings)) . ")$'";
 }
 
 function MetricsVisits($sinceSQL, $humanSQL) {
@@ -158,7 +176,7 @@ function MetricsVisits($sinceSQL, $humanSQL) {
 	$gap = (int)METRICS_VISIT_GAP_MIN;
 	$sql = sprintf("
 		WITH h AS (
-			SELECT sessionid, hit_datetime, hit_url, referrer, user_agent,
+			SELECT sessionid, hit_datetime, hit_url, referrer, user_agent, hit_ip, hit_addr,
 				LAG(hit_datetime) OVER (PARTITION BY sessionid ORDER BY hit_datetime) AS prev
 			FROM sitehits
 			WHERE hit_datetime >= '%s' AND hit_url LIKE '%%irev.net%%' AND %s AND %s AND %s
@@ -172,7 +190,9 @@ function MetricsVisits($sinceSQL, $humanSQL) {
 			GROUP_CONCAT(SUBSTRING(hit_url, LOCATE('/', hit_url)) ORDER BY hit_datetime SEPARATOR '\\n') AS path,
 			SUBSTRING_INDEX(GROUP_CONCAT(
 				CASE WHEN COALESCE(referrer,'') = '' OR referrer REGEXP '^https?://([a-z0-9-]+[.])?irev[.]net' THEN NULL ELSE referrer END
-				ORDER BY hit_datetime SEPARATOR '\\n'), '\\n', 1) AS came_from
+				ORDER BY hit_datetime SEPARATOR '\\n'), '\\n', 1) AS came_from,
+			SUBSTRING_INDEX(GROUP_CONCAT(hit_ip ORDER BY hit_datetime SEPARATOR '\\n'), '\\n', 1) AS ip,
+			SUBSTRING_INDEX(GROUP_CONCAT(COALESCE(hit_addr,'') ORDER BY hit_datetime SEPARATOR '\\n'), '\\n', 1) AS hostname
 		FROM v GROUP BY sessionid, visit_no
 		ORDER BY started DESC",
 		MetricsEsc($sinceSQL), $humanSQL, MetricsNotMineSQL(), MetricsRealHostSQL(), $gap);
@@ -264,18 +284,23 @@ function AdminDisplaySiteStats() {
 
 	// --- robots: everything the human filter left out
 	$botrows = MetricsRows(sprintf(
-		"SELECT COALESCE(user_agent,'') AS ua, COUNT(*) AS hits,
+		"SELECT COALESCE(user_agent,'') AS ua, (%s) AS cloud, COUNT(*) AS hits,
 			SUM(hit_datetime >= '%s') AS t, SUM(hit_datetime >= '%s') AS w
 			FROM sitehits
 			WHERE hit_datetime >= '%s' AND hit_url LIKE '%%irev.net%%' AND %s AND %s AND NOT (%s)
-			GROUP BY ua ORDER BY hits DESC",
-		DatePHPtoSQL($edges["Today"]), DatePHPtoSQL($edges["7 days"]), MetricsEsc($since), MetricsNotMineSQL(), MetricsRealHostSQL(), $humanSQL));
+			GROUP BY ua, cloud ORDER BY hits DESC",
+		MetricsCloudSQL(), DatePHPtoSQL($edges["Today"]), DatePHPtoSQL($edges["7 days"]), MetricsEsc($since), MetricsNotMineSQL(), MetricsRealHostSQL(), $humanSQL));
 	if (!is_array($botrows)) { $botrows = array(); }
 	$labels = array_keys($edges);
 	$bots = array();       // label => hits
 	$botTotal = 0;
 	foreach ($botrows as $b) {
-		$name = MetricsBotName($b['ua']);
+		if ((int)$b['cloud'] == 1) {
+			// browser-looking user agent from a cloud server: one bucket, not a list of fake Chromes
+			$name = "(cloud server)";
+		} else {
+			$name = MetricsBotName($b['ua']);
+		}
 		$bots[$name] = ($bots[$name] ?? 0) + (int)$b['hits'];
 		$botTotal += (int)$b['hits'];
 		$win[$labels[0]]['robots'] += (int)$b['t'];
@@ -347,7 +372,7 @@ function AdminDisplaySiteStats() {
 				<p class="metricsNote">No visits with 2+ pages or an outside referrer in this period.</p>
 			<?php } else { ?>
 			<table class="metricsTable metricsVisits">
-				<thead><tr><th>When</th><th class="num">Pages</th><th>Path</th><th>Came from</th><th>On</th></tr></thead>
+				<thead><tr><th>When</th><th class="num">Pages</th><th>Path</th><th>Came from</th><th>On</th><th>IP</th></tr></thead>
 				<tbody>
 				<?php foreach (array_slice($recent, 0, 40) as $v) {
 					$path = array_filter(explode("\n", (string)$v['path']), 'strlen');
@@ -367,6 +392,17 @@ function AdminDisplaySiteStats() {
 						?></td>
 						<td><?= htmlspecialchars($rhost); ?></td>
 						<td><?= htmlspecialchars(MetricsDevice($v['ua'])); ?></td>
+						<?php
+							// Show the IP; hover for the hostname Apache looked up (HostnameLookups On).
+							// Always a tooltip: an empty [] means the IP didn't reverse to a name
+							// (Apache stored nothing, or just the IP again).
+							$visitor_ip = (string)$v['ip'];
+							$visitor_hostname = (string)$v['hostname'];
+							if ($visitor_hostname === $visitor_ip) {
+								$visitor_hostname = '';
+							}
+						?>
+						<td class="nowrap" title="[<?= htmlspecialchars($visitor_hostname, ENT_QUOTES); ?>]"><?= htmlspecialchars($visitor_ip); ?></td>
 					</tr>
 				<?php } ?>
 				</tbody>
